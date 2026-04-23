@@ -307,7 +307,7 @@ handle_call({destroy_client, Client}, _, #state{clients = Clients} = S) ->
 handle_call({destroy_service, Service}, _, #state{services = Services} = S) ->
     ros_service:destroy(Service),
     ros_context:update_ros_discovery(),
-    {reply, ok, S#state{services = [ Srv || Srv <- Services, S /=  Service]}};
+    {reply, ok, S#state{services = [ Srv || Srv <- Services, Srv /=  Service]}};
 handle_call(get_name, _, #state{name = N} = S) ->
     {reply, N, S};
 handle_call({on_client_request, {_, Msg}}, _, S) ->

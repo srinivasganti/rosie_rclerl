@@ -13,16 +13,18 @@
         undeclare_parameters/1,
         get_parameters/1,
         set_parameters/1,
-        parameter_description/1]).
+        parameter_description/1,
+        destroy_service_removes_state/1]).
 
 -record(suite_config, { ros_node }).
- 
+
 all() -> [valid_parameters_declarations,
         invalid_parameters_declarations,
         undeclare_parameters,
         get_parameters,
         set_parameters,
-        parameter_description].
+        parameter_description,
+        destroy_service_removes_state].
  
 init_per_suite(Config) ->
         {ok,_} = application:ensure_all_started(rosie_rclerl),
@@ -146,6 +148,58 @@ set_parameters(Config) ->
         ros_node:declare_parameter(Node, "unset"),
         ?assertMatch(success, ros_node:set_parameter(Node, #ros_parameter{name = "unset", type=?PARAMETER_NOT_SET})),
         ?assert(ros_node:has_parameter(Node, "unset")),
+        ok.
+
+%% Regression test for the wrong-variable bug in ros_node:handle_call(destroy_service).
+%% Before the fix, destroy_service used `S /= Service` (the state record vs the
+%% service ref) in its list-comprehension filter. `S` is the #state{} record and
+%% `Service` is a ref tuple, so the filter was always true and the list was
+%% copied unchanged — destroyed service handles were stopped via
+%% ros_service:destroy/1 but never removed from `#state.services`.
+%%
+%% The bug is a silent state leak, not a crash. ros_services_sup uses
+%% `restart => transient`, so the stopped process is NOT restarted on normal
+%% exit, and `pg` auto-cleans the group membership. Subsequent
+%% `get_all_dds_entities/1` calls still iterate the stale handle but the pg
+%% lookup returns [], which a downstream path would crash on; however in
+%% ordinary single-shot destroy scenarios the effect is simply that the node
+%% reports entity counts that still include the destroyed service.
+%%
+%% The test creates a service, snapshots entity counts, destroys the service,
+%% and asserts the counts STRICTLY DECREASE. With the bug the counts stay flat
+%% (stale handle keeps contributing); with the fix they drop.
+destroy_service_removes_state(Config) ->
+        Node = ?config(suite_config, Config),
+        Service = rcl_interfaces_get_parameters_srv,
+        Callback = {?MODULE, self()},
+
+        %% Create a service.
+        S = ros_node:create_service(Node, Service, Callback),
+        ?assertMatch({ros_service, _, _}, S),
+        {W1, R1} = ros_node:get_all_dds_entities(Node),
+        ct:pal("after create: writers=~p readers=~p", [length(W1), length(R1)]),
+
+        %% Destroy it.
+        ?assertMatch(ok, ros_node:destroy_service(Node, S)),
+
+        %% Wait for pg/supervisor cleanup to settle.
+        timer:sleep(100),
+
+        %% REGRESSION INVARIANT: with the pre-fix bug (`S /= Service` in
+        %% the destroy_service list-comp — filter compares the state record
+        %% against the service ref, always true, list unchanged), the
+        %% destroyed handle remains in #state.services. A subsequent
+        %% get_all_dds_entities/1 call iterates the stale handle and
+        %% returns IDENTICAL entity counts — no cleanup visible.
+        %%
+        %% With the fix (`Srv /= Service`), the destroyed handle is
+        %% actually removed, and get_all_dds_entities reports strictly
+        %% fewer writers AND readers.
+        {W2, R2} = ros_node:get_all_dds_entities(Node),
+        ct:pal("after destroy: writers=~p readers=~p", [length(W2), length(R2)]),
+        ?assert(length(W2) < length(W1)),
+        ?assert(length(R2) < length(R1)),
+
         ok.
 
 parameter_description(Config) ->
